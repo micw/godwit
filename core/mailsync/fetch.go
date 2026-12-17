@@ -164,7 +164,27 @@ func run(ctx context.Context, db *store.DB, recv backend.Receiver, accountID int
 	req.Account, req.Folders, req.Only, req.Older = backend.Cursor(a.cursor), states, only, older
 	req.Window = backend.Window{Newest: a.limit, Since: a.since(time.Now())}
 	req.Pages, req.PageSize, req.Local = BackfillPages, BackfillPage, s
-	more, err = recv.Sync(ctx, req, s.commit)
+	commit := s.commit
+	if older == 0 && bus != nil {
+		var progress roundProgress
+		stop := progress.start(bus, accountID)
+		defer stop()
+		req.FolderProgress = func(ref backend.FolderRef, visited, total int) {
+			name := ""
+			if f := s.folders[ref]; f != nil {
+				name = f.name
+			}
+			progress.folder(name, visited, total)
+		}
+		commit = func(page backend.Page) error {
+			if err := s.commit(page); err != nil {
+				return err
+			}
+			progress.stored(page)
+			return nil
+		}
+	}
+	more, err = recv.Sync(ctx, req, commit)
 	// A folder the server refused was skipped; the others completed.
 	var refused *backend.FolderError
 	if err != nil && !errors.As(err, &refused) {
