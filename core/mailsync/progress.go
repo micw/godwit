@@ -22,16 +22,21 @@ func (p *roundProgress) folder(name string, visited, total int) {
 }
 
 func (p *roundProgress) stored(page backend.Page) {
-	var n int
+	var n, previews int
 	var size int64
 	for _, c := range page.Changes {
 		if m, ok := c.(backend.MessageAppeared); ok && m.Content != nil {
+			if m.Content.Preview != nil {
+				previews++
+				continue
+			}
 			n++
 			size += max(0, m.Content.Size)
 		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.value.Previews += previews
 	p.value.Messages += n
 	p.value.Bytes += size
 }

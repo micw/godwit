@@ -203,6 +203,12 @@ func TestSyncProgressUpdatesOpenMenuWithoutRefresh(t *testing.T) {
 	if h.tt.HasText("↓ 0") || h.tt.HasText(i18n.Tf("shell.sync.rate", "0.0")) || h.tt.HasText(i18n.Tf("shell.sync.downloaded", 0)) {
 		t.Fatal("an idle folder check was shown as a stalled download")
 	}
+	p.Previews = 80
+	show()
+	h.see(i18n.T("palette.act.preview") + ": 80")
+	p = events.Progress{Messages: 8, BodiesTotal: 80, Elapsed: 4 * time.Second}
+	show()
+	h.see(i18n.T("settings.signature.content") + ": 8 / 80")
 	h.advance(2 * refreshEvery)
 	if h.app.refreshes != refreshes || svc.list.calls.Load() != lists {
 		t.Fatalf("progress triggered %d refreshes and %d list reads", h.app.refreshes-refreshes, svc.list.calls.Load()-lists)

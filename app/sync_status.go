@@ -238,20 +238,25 @@ func (a *App) syncStatus(hs []syncHealth, hasAlert bool) (ui.Element, bool) {
 		if dotLevel != syncBusy && !hasAlert {
 			return text
 		}
-		messages, reporting := 0, false
+		messages, previews, reporting := 0, 0, false
 		for _, h := range hs {
 			if p, ok := a.syncProgress[h.acc.ID]; ok {
 				messages += p.Messages
+				previews += p.Previews
 				reporting = true
 			}
 		}
-		if !reporting || messages == 0 {
+		if !reporting || messages+previews == 0 {
 			return text
 		}
 		if accessible {
-			return i18n.Tf("shell.sync.downloaded", messages)
+			label := i18n.Tf("shell.sync.downloaded", messages)
+			if previews > 0 {
+				label += fmt.Sprintf(" · %s: %d", i18n.T("palette.act.preview"), previews)
+			}
+			return label
 		}
-		return fmt.Sprintf("↓ %d", messages)
+		return fmt.Sprintf("↓ %d", messages+previews)
 	}
 	chip := kit.SidebarItem(kit.SidebarItemOpts{Small: true, OnClick: func() { defer live.Bump(); a.syncOpen = !a.syncOpen }}).
 		Style(style.Padding(0, th.Space(1.5))).Style(style.Gap(th.Space(1.5))).Style(style.TextColor(t.Muted)).Expanded(live.F(func() bool { return a.syncOpen })).Label(live.F(func() string { return caption(true) })).Style(style.Shrink(1)).Style(style.MinWidth(0))
@@ -383,15 +388,22 @@ func syncProgressDetails(p events.Progress, indent float32) {
 			kit.Tooltip(folder, p.Folder)
 		}
 		count := i18n.Tf("shell.sync.downloaded", p.Messages)
+		if p.Previews > 0 {
+			kit.Text(fmt.Sprintf("%s: %d", i18n.T("palette.act.preview"), p.Previews), t.Text.Xs)
+		}
+		if p.BodiesTotal > 0 {
+			count = fmt.Sprintf("%s: %d / %d", i18n.T("settings.signature.content"), p.Messages, p.BodiesTotal)
+			kit.Progress(float32(p.Messages), float32(p.BodiesTotal), count)
+		}
 		if p.Bytes > 0 {
 			count += " · " + formatBytes(p.Bytes)
 		}
-		if p.Messages > 0 {
+		if p.Messages > 0 || p.BodiesTotal > 0 {
 			kit.Text(count, t.Text.Xs).Style(style.TextColor(t.Muted))
 		}
 		elapsed := p.Elapsed.Truncate(time.Second).String()
-		if p.Elapsed > 0 && p.Messages > 0 {
-			rate := fmt.Sprintf("%.1f", float64(p.Messages)/p.Elapsed.Seconds())
+		if p.Elapsed > 0 && p.Messages+p.Previews > 0 {
+			rate := fmt.Sprintf("%.1f", float64(p.Messages+p.Previews)/p.Elapsed.Seconds())
 			elapsed += " · " + i18n.Tf("shell.sync.rate", rate)
 		}
 		kit.Text(elapsed, t.Text.Xs).Style(style.TextColor(t.Muted))

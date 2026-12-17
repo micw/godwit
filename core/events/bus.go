@@ -16,6 +16,8 @@ type Progress struct {
 	Bytes                     int64
 	Elapsed                   time.Duration
 	FoldersDone, FoldersTotal int
+	Previews                  int // rows still waiting for MIME in the metadata pass
+	BodiesTotal               int // pending MIME count when this content pass started
 }
 
 const (

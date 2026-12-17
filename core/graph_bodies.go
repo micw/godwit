@@ -109,6 +109,8 @@ func (s *Service) fillGraphBodies(ctx context.Context, accountID int64, reader g
 	defer publish()
 	var refusal error
 	processed := 0
+	var size int64
+	lastProgress := time.Time{}
 	for batch := range slices.Chunk(rows.Values, 4) {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -147,6 +149,13 @@ func (s *Service) fillGraphBodies(ctx context.Context, accountID int64, reader g
 			changed.MessageIDs = append(changed.MessageIDs, m.id)
 			changed.ThreadIDs = append(changed.ThreadIDs, m.thread)
 			processed++
+			size += body.Size
+		}
+		if time.Since(lastProgress) >= time.Second && (time.Since(start) >= quietRound || len(rows.Values) > 4) {
+			lastProgress = time.Now()
+			s.bus.Publish(events.Event{Type: events.SyncProgress, AccountID: accountID, Progress: &events.Progress{
+				Messages: processed, BodiesTotal: len(rows.Values), Bytes: size, Elapsed: lastProgress.Sub(start),
+			}})
 		}
 		if time.Since(last) >= 2*time.Second {
 			publish()
