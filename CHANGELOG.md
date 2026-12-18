@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.2
+
+Windows now uses Godwit's standard installer, application identity and profile. Install this build manually; it does not migrate the separate 2026.12.1 profile. Updates from this build continue on the signed micw channel. Graph preview tracking no longer consumes an upstream database migration number. Complete pending downloads and check account compatibility before switching to official releases.
+
 ## 2026.12.1
 
 First unofficial micw build based on Godwit 1.47.0. Includes Microsoft 365 work and school accounts, Graph sync and outbox changes, clearer unread mail, editable pasted tables and a separate Windows profile. Windows updates use the signed micw release channel. The Windows executables do not carry an Authenticode certificate.

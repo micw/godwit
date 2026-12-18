@@ -258,6 +258,12 @@ func (db *DB) init(ctx context.Context, path string) error {
 			return fmt.Errorf("store: migration %d: %w", v, err)
 		}
 	}
+	// Fork-only extension: reserve user_version for upstream migrations.
+	// Reconcile the queue before switching to builds without preview support.
+	if _, err := db.Execute(ctx, `CREATE TABLE IF NOT EXISTS graph_pending (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE)`); err != nil {
+		return fmt.Errorf("store: Graph preview queue: %w", err)
+	}
 	perftrace.Mark("store.migrations")
 	dropBackups(path, cur)
 	err = db.convertAutoVacuum(ctx)

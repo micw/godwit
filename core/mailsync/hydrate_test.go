@@ -72,19 +72,25 @@ func TestGraphPreviewHydrate(t *testing.T) {
 	assert.Len(t, e.rows("SELECT * FROM thread_refs WHERE message_id_hdr = 'other@x'"), 1)
 }
 
-func TestGraphPendingUpgradeFromUnversionedQueue(t *testing.T) {
-	e, id := previewEnv(t)
+func TestGraphPendingOutsideUpstreamMigrations(t *testing.T) {
+	e := newEnv(t)
 	path := store.Str(e.rows("PRAGMA database_list")[0][2])
-	// Local builds already had the pending table before its migration.
-	_, err := e.db.Execute(e.ctx, fmt.Sprintf("PRAGMA user_version = %d", len(store.Migrations)-1))
+	version := store.Int(e.rows("PRAGMA user_version")[0][0])
+	// An existing upstream profile is current but has no fork extension.
+	_, err := e.db.Execute(e.ctx, "DROP TABLE graph_pending")
 	require.NoError(t, err)
 	require.NoError(t, e.db.Close())
 	db, err := store.Open(e.ctx, path)
 	require.NoError(t, err)
-	t.Cleanup(func() { db.Close() })
 	e.db = db
-	assert.Equal(t, int64(len(store.Migrations)), store.Int(e.rows("PRAGMA user_version")[0][0]))
-	assert.Equal(t, [][]any{{id}}, e.rows("SELECT message_id FROM graph_pending"))
+	assert.Equal(t, version, store.Int(e.rows("PRAGMA user_version")[0][0]))
+	assert.Empty(t, e.rows("SELECT message_id FROM graph_pending"))
+	// The presence of our table is never a reason to downgrade a newer database.
+	_, err = db.Execute(e.ctx, fmt.Sprintf("PRAGMA user_version = %d", version+1))
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	_, err = store.Open(e.ctx, path)
+	require.ErrorIs(t, err, store.ErrNewerDatabase)
 }
 
 func TestGraphPendingReopenAndCascade(t *testing.T) {
