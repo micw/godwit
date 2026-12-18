@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.1
+
+First unofficial micw build based on Godwit 1.47.0. Includes Microsoft 365 work and school accounts, Graph sync and outbox changes, clearer unread mail, editable pasted tables and a separate Windows profile. Windows updates use the signed micw release channel. The Windows executables do not carry an Authenticode certificate.
+
 ## [1.47.0](https://github.com/godwit-email/godwit/compare/v1.46.0...v1.47.0) (2026-12-17)
 
 

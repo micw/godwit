@@ -361,7 +361,7 @@ func TestDefaultDataDirHeadless(t *testing.T) {
 	}
 	want := filepath.Join(cfg, "Godwit")
 	if runtime.GOOS == "windows" { // outside %APPDATA%, which an MSIX virtualizes
-		want = filepath.Join(home, ".godwit")
+		want = filepath.Join(home, ".godwit-micw")
 	}
 	if dir != want {
 		t.Fatalf("data dir %q, want %q", dir, want)

@@ -207,11 +207,12 @@ type syncBatch struct {
 
 // App is the interface's state. Every field is read and written on the UI thread.
 type App struct {
-	svc   Service
-	plat  Platform
-	post  func(func())
-	clock Clock
-	oauth OAuthFlow
+	svc           Service
+	plat          Platform
+	post          func(func())
+	clock         Clock
+	oauth         OAuthFlow
+	pendingDrafts map[draftRequest]bool
 
 	ctx      context.Context // cancelled by Close or Start's ctx
 	cancel   context.CancelFunc
@@ -307,11 +308,15 @@ type App struct {
 	syncing    map[int64]bool      // accounts syncing now
 	syncAsked  map[int64]bool      // accounts whose SyncNow, asked for here, has not returned
 	syncErr    map[int64]syncFail  // each account's failing sync, until it syncs
+	syncTopic  *live.Topic         // what the sync status reads of syncing, syncErr, syncedAt (syncChanged)
+	minute     *ui.Signal[int]     // the window's minute, for the ages the sync status shows (minuteTick)
 	syncOpen   bool                // the sync status's account list shows
 	syncedAt   time.Time           // the last successful sync; zero before one
 	syncedAtBy map[int64]time.Time // each account's last successful sync since launch
 	ticking    bool                // a minute tick redraws the sync age
 	offScreen  bool                // the main window is out of sight (SetOffScreen): hidden to the menu bar, or minimized
+
+	syncProgress map[int64]events.Progress // latest snapshot of each active round
 
 	addAccount *onboarding // the add-account sheet; nil when closed
 	mail       *mailPage   // the Mail section
@@ -392,7 +397,9 @@ func New(d Deps) *App {
 	a.pages[PageKit] = &kitPage{}
 	a.dev = d.Dev
 	a.syncing, a.syncAsked, a.syncErr, a.syncedAtBy = map[int64]bool{}, map[int64]bool{}, map[int64]syncFail{}, map[int64]time.Time{}
+	a.syncProgress = map[int64]events.Progress{}
 	a.undoToasts = map[int64]bool{}
+	a.syncTopic = live.NewTopic()
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	a.quit = d.Quit
 	a.pumpDone = make(chan struct{})
@@ -630,6 +637,7 @@ func (a *App) load() {
 		}
 		gone := func(id int64, _ bool) bool { _, ok := unread[id]; return !ok } // a removed account
 		maps.DeleteFunc(a.syncing, gone)
+		maps.DeleteFunc(a.syncProgress, func(id int64, _ events.Progress) bool { return gone(id, false) })
 		maps.DeleteFunc(a.syncErr, func(id int64, _ syncFail) bool { return gone(id, false) })
 		switch {
 		case len(accs) == 0 && a.route.Page != PageOnboarding:
@@ -801,15 +809,16 @@ func (a *App) OnUI(f func()) { a.onUI(f) }
 // thread): the drafts list is read again, and the pane follows its draft.
 func (a *App) ComposeWindowsChanged() {
 	defer live.Bump() // called from the platform, outside the view's handlers
-	if _, ok := draftsOf(a.mail.folders, a.mail.view); ok {
+	if _, ok := draftsOf(a.mail.view); ok {
 		a.mail.reload()
 	}
 }
 
-// onUI posts f to the UI thread unless the App has closed by then.
+// onUI posts f to the UI thread unless the App has closed by then. The
+// post Bumps after f (live.Post): a Bump here too would make every Page
+// anew twice.
 func (a *App) onUI(f func()) {
 	a.post(func() {
-		defer live.Bump()
 		if a.ctx.Err() == nil {
 			f()
 		}

@@ -1,0 +1,102 @@
+name: Build micw release candidates
+
+# Only build artifacts. Publication is a separate, explicit maintainer action.
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'micw/godwit' && github.actor == 'micw'
+    runs-on: windows-latest
+    environment: micw-release
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - run: mise run generate
+      - run: go test ./cmd/godwit -run '^TestDefaultDataDirHeadless$'
+      - run: cd web && bun run build
+      - name: Build and sign Windows update
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MYGO_UPDATER_PRIVATE_KEY"
+          go tool mygo build -platform windows/amd64 -skip-build-command -o dist/micw
+      - name: Assemble installer, ZIP and update files
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, pathlib, shutil, zipfile
+          src = pathlib.Path('dist/micw/windows-amd64')
+          dst = pathlib.Path('release')
+          dst.mkdir()
+          manifest = 'update-windows-amd64.json'
+          version = json.loads((src / manifest).read_text(encoding='utf-8'))['version']
+          for name in (manifest, f'godwit-{version}-windows-amd64.tar.gz', f'godwit-setup-{version}-amd64.exe'):
+              shutil.copyfile(src / name, dst / name)
+          with zipfile.ZipFile(dst / f'godwit-{version}-windows-amd64.zip', 'x', zipfile.ZIP_DEFLATED) as z:
+              for name in ('Godwit.exe', 'Sqlitecore.dll', '.mygo-files'):
+                  z.write(src / name, 'Godwit/' + name)
+              z.write('LICENSE', 'Godwit/LICENSE.txt')
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-amd64
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  arch:
+    if: github.repository == 'micw/godwit' && github.actor == 'micw'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      MICW_ARCH_PACKAGE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - run: mise run generate
+      - run: go tool mygo build -platform linux/amd64 -o dist/micw
+      - name: Package for pacman
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/micw/linux-amd64/
+          cd dist/micw/linux-amd64
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('PKGBUILD')
+          t = p.read_text()
+          assert "pkgname='godwit'" in t and 'install -d "$pkgdir"/opt/godwit' in t
+          t = t.replace("pkgname='godwit'", "pkgname='godwit-git'\nprovides=('godwit')\nconflicts=('godwit' 'godwit-bin')")
+          t = t.replace("license=('LicenseRef-custom')", "license=('Apache-2.0')")
+          t = t.replace('install -d "$pkgdir"/opt/godwit', '''install -d "$pkgdir"/opt/godwit "$pkgdir"/usr/bin
+          ln -s /opt/godwit/godwit "$pkgdir"/usr/bin/godwit
+          install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"''')
+          p.write_text(t)
+          PY
+          docker run --rm -v "$PWD:/pkg" -w /pkg archlinux:base-devel bash -euc '
+            useradd -m builder
+            chown -R builder:builder /pkg
+            runuser -u builder -- makepkg --nodeps --noconfirm
+            pacman -Qip ./godwit-git-*.pkg.tar.zst
+          '
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: arch-x86_64
+          path: dist/micw/linux-amd64/godwit-git-*.pkg.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

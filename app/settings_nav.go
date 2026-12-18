@@ -146,24 +146,29 @@ func pageIcon(icon string, selected bool) {
 // Sidebar: the accounts group (mail accounts and address books with no mail
 // account, each with its mark, a status dot and what it syncs, and 添加账户
 // in its title), then the pages, a group each. A search keeps the pages that
-// match.
-func (p *settingsPage) Sidebar() { live.Page(p.sidebar) }
-
-func (p *settingsPage) sidebar() {
+// match. Keep the search field and scroll view mounted, and don't replace
+// a hovered or pressed page when a sync changes an account's badge.
+func (p *settingsPage) Sidebar() {
 	c := ui.Current()
 	a := p.a
 	t, th := theme.Of(), ui.Untrack(c.Theme)
-	cur, _ := p.section()
-	cur = settingsParent(cur)
 	a.sidebarScroll(func() {
 		if !splitChrome() {
 			p.searchField()
 		}
-		live.On(func() string { return p.query }, func(query string) { // as typed, the field keeping its focus
-			hit := p.matching(query)
-			if hit.accounts {
-				p.accountsGroup(hit, cur)
-			}
+		type nav struct{ query, cur string }
+		live.On(func() nav {
+			sec, _ := p.section()
+			return nav{p.query, settingsParent(sec)}
+		}, func(n nav) {
+			cur := n.cur
+			sidebarRowsOn(p.accountsGroupKey, func(press func(bool)) {
+				// An account rename can change which rows match the same query.
+				if hit := p.matching(n.query); hit.accounts {
+					p.accountsGroup(hit, cur, press)
+				}
+			})
+			hit := p.matching(n.query)
 			for _, g := range settingsNav {
 				pages := slices.DeleteFunc(slices.Clone(g.pages), func(sec string) bool { return !slices.Contains(hit.apps, sec) })
 				if len(pages) == 0 {
@@ -190,9 +195,51 @@ func (p *settingsPage) sidebar() {
 	})
 }
 
+// accountsGroupKey follows the order, search names, marks and badges read by
+// accountsGroup and entryRow. A running sync alone doesn't change a badge.
+func (p *settingsPage) accountsGroupKey() uint64 {
+	a := p.a
+	var h sideSum
+	h.reset()
+	h.int(int64(len(a.accounts)))
+	for _, acc := range a.accounts {
+		h.int(acc.ID)
+		h.int(int64(acc.Position))
+		h.str(acc.Kind)
+		h.str(accountAddr(acc))
+		h.str(acc.Email)
+		h.str(acc.Alias)
+		h.str(acc.Provider)
+		h.str(acc.Icon)
+		icon, ok := a.customIcons[acc.ID]
+		h.bool(ok && icon.key == acc.Icon && icon.img != nil)
+		level := syncOK
+		if _, failed := a.syncErr[acc.ID]; failed || acc.Status != "ok" {
+			level = a.syncHealth(acc).level
+		}
+		h.bool(level == syncAction)
+		h.bool(level == syncRetrying)
+	}
+	h.int(int64(len(a.addressBooks)))
+	for _, ab := range a.addressBooks {
+		h.int(ab.Account)
+		action, retrying := abTrouble(ab)
+		h.bool(action)
+		h.bool(retrying)
+		if ab.Account == 0 {
+			h.int(ab.ID)
+			h.int(int64(ab.SortOrder))
+			h.str(ab.Name)
+			h.str(ab.Preset)
+			h.str(ab.URL)
+		}
+	}
+	return h.sum()
+}
+
 // accountsGroup is the sidebar's accounts: a title with 添加账户 at its end,
 // then a row per account or address book, dragged to reorder.
-func (p *settingsPage) accountsGroup(hit searchHit, cur string) {
+func (p *settingsPage) accountsGroup(hit searchHit, cur string, press func(bool)) {
 	c := ui.Current()
 	a := p.a
 	t, th := theme.Of(), ui.Untrack(c.Theme)
@@ -200,7 +247,7 @@ func (p *settingsPage) accountsGroup(hit searchHit, cur string) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(gap)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(gap, 0, gap, th.Space(2))).Children(func() { // the button's height makes the title's
 			kit.Text(i18n.T("settings.accounts"), t.Text.Xs).Style(s.TextColor(t.Muted)).Style(s.Grow(1))
-			kit.IconButton("plus", i18n.T("settings.add_account"), kit.ButtonOpts{Variant: kit.Ghost, Size: kit.SizeXs}).OnClick(live.H(a.openAddAccount))
+			kit.IconButton("plus", i18n.T("settings.add_account"), kit.ButtonOpts{Variant: kit.Ghost, Size: kit.SizeXs}).OnPress(press).OnClick(live.H(a.openAddAccount))
 		})
 		entries := a.accountEntries()
 		entry := func(e accountEntry) {
@@ -208,7 +255,7 @@ func (p *settingsPage) accountsGroup(hit searchHit, cur string) {
 			if e.ab != nil {
 				route = addressBookRoute(e.ab.ID)
 			}
-			p.entryRow(e, route == cur, route)
+			p.entryRow(e, route == cur, route, press)
 		}
 		if n := len(entries); hit.email == "" && n > 1 { // dragged to reorder; not while a search hides some
 			reorderList(a.accountEntries, accountEntry.key, accountEntry.name, p.moveEntry, func(e accountEntry, i, _ int) {

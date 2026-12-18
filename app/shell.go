@@ -183,15 +183,27 @@ func (a *App) onEvent(ev events.Event) {
 	case events.AddressBooksChanged:
 		a.mail.reader.avatarsChanged(contactsChanged)
 		a.contacts().avatars = nil
-	case events.SyncStarted: // only the sync status shows it: nothing it reads changed, so no refresh
+	case events.SyncStarted:
+		delete(a.syncProgress, ev.AccountID)
 		a.syncing[ev.AccountID] = true
+		a.syncChanged()
 		return
-	case events.Dropped: // events were lost: a sync's end may be among them, and a round still running says so again only at its end
+	case events.SyncProgress: // status only: mail changes have their own events
+		if ev.Progress != nil {
+			a.syncing[ev.AccountID] = true // the start may have been dropped
+			a.syncProgress[ev.AccountID] = *ev.Progress
+			a.syncTopic.Bump()
+			live.Unchanged()
+		}
+		return
+	case events.Dropped: // a sync's end may have been lost
+		clear(a.syncProgress)
 		clear(a.syncing)
 	case events.SyncFinished:
 		_, failed := a.syncErr[ev.AccountID]
 		waiting := a.mail.older.notYet != 0
 		delete(a.syncing, ev.AccountID)
+		delete(a.syncProgress, ev.AccountID)
 		delete(a.syncErr, ev.AccountID)
 		now := a.clock.Now()
 		if a.syncBatch == nil { // a Sync All sets it once all its accounts finish
@@ -200,6 +212,11 @@ func (a *App) onEvent(ev events.Event) {
 		a.syncedAtBy[ev.AccountID] = now
 		a.mail.older.notYet = 0
 		a.tick()
+		if !failed && !waiting {
+			// What the round changed comes as its own events, or the
+			// refresh below reads it.
+			a.syncChanged()
+		}
 		if !failed && !waiting && a.countsLaterFor(ev.AccountID) {
 			// A round's mail changes come as their own events. What only its
 			// end can change (the accounts, a new folder) waits for the
@@ -211,6 +228,7 @@ func (a *App) onEvent(ev events.Event) {
 		}
 	case events.SyncFailed:
 		delete(a.syncing, ev.AccountID)
+		delete(a.syncProgress, ev.AccountID)
 		f := a.syncErr[ev.AccountID]
 		f.err, f.kind = ev.Error, ev.Kind
 		if f.since.IsZero() {
@@ -429,6 +447,7 @@ func (a *App) reportButton(err error, tone kit.Tone) {
 func (a *App) View() {
 	c := ui.Current()
 	kit.ToastClock(a.clock.Now)
+	a.minute = minuteTick() // before the sync status reads it
 	type look struct {
 		theme, density, lang string
 		font, body           int
@@ -642,13 +661,12 @@ func (a *App) titleBar(h float32) {
 				a.titleSearch()
 			}
 			ui.Spacer()
-			if k.page == PageMail {
-				a.mail.titleActions()
-			}
 			if k.contacts {
 				a.page().(*contactsPage).titleActions()
 			}
 		})
+		// An unread count change replaces the title, not a pressed action.
+		live.Show(func() bool { return a.route.Page == PageMail }, a.mail.titleActions)
 		a.titleSync()
 	})
 	_ = t
@@ -819,7 +837,6 @@ func (a *App) contextBar() {
 						}
 					})
 					ui.Spacer()
-					a.mail.titleActions()
 				case k.contacts:
 					ui.Row().Style(s.Align(s.Center), s.Gap(th.Space(2)), s.Width(live.F(func() float32 { return a.listWidth() + th.Space(2) })), s.MinWidth(0), s.Shrink(titleShrink), s.Padding(0, th.Space(2), 0, th.Space(1))).Children(func() {
 						titleText(k.title, k.sub)
@@ -832,6 +849,7 @@ func (a *App) contextBar() {
 					})
 				}
 			})
+			live.Show(func() bool { return a.route.Page == PageMail }, a.mail.titleActions)
 		})
 		a.titleSync()
 	})
@@ -1110,52 +1128,83 @@ func (a *App) sidebarFoot() {
 				ui.Text("Kit")
 			})
 		}
-		tick := minuteTick()
-		live.On(func() string { return a.syncKey(tick) }, func(string) {
+		// Keep Settings outside the changing status subtree: replacing its
+		// button between pointer press and release cancels the click.
+		placement := ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: theme.PopupOffset}
+		live.On(a.syncKey, func(string) {
 			hs := a.syncHealths()
-			alertCard, hasAlert := a.syncAlertCard(hs)
-			foot := ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(th.Space(1)))
-			foot.Children(func() {
-				b := kit.SidebarItem(kit.SidebarItemOpts{Small: true, OnClick: func() { defer live.Bump(); a.navigate(Route{Page: PageSettings}) }}).
-					Style(s.Gap(th.Space(2)), s.NoShrink(true))
-				b.Children(func() {
-					kit.SidebarIcon(b, "sliders-horizontal", false)
-					kit.Text(i18n.T("shell.nav.settings"), t.Text.Sm).Style(s.SingleLine(true))
-				})
-				a.syncStatus(hs, hasAlert)
-			})
-			if len(hs) > 0 {
-				anchor := foot
-				if hasAlert {
-					anchor = alertCard
-				}
-				kit.PopoverAt(anchor, live.Sig(&a.syncOpen), ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: theme.PopupOffset}, func() { a.syncMenu(hs) })
+			if card, ok := a.syncAlertCard(hs); ok {
+				kit.PopoverAt(card, live.Sig(&a.syncOpen), placement, func() { a.syncMenu(hs) })
 			}
+		})
+		foot := ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(th.Space(1)))
+		foot.Children(func() {
+			b := kit.SidebarItem(kit.SidebarItemOpts{Small: true, OnClick: func() { defer live.Bump(); a.navigate(Route{Page: PageSettings}) }}).
+				Style(s.Gap(th.Space(2)), s.NoShrink(true))
+			b.Children(func() {
+				kit.SidebarIcon(b, "sliders-horizontal", false)
+				kit.Text(i18n.T("shell.nav.settings"), t.Text.Sm).Style(s.SingleLine(true))
+			})
+			live.On(a.syncKey, func(string) {
+				hs := a.syncHealths()
+				hasAlert := len(hs) > 0 && a.syncBatch == nil && hs[0].level >= syncRetrying
+				if _, ok := a.syncStatus(hs, hasAlert); ok && !hasAlert {
+					kit.PopoverAt(foot, live.Sig(&a.syncOpen), placement, func() { a.syncMenu(hs) })
+				}
+			})
 		})
 	})
 }
 
-// syncKey sums up what the sync status shows: its parts are made anew as it
-// changes. Call it in the binding of a component that made a minuteTick,
-// passed here, so "synced 5 minutes ago" moves on.
-func (a *App) syncKey(tick *ui.Signal[int]) string {
-	tick.Get()
+// syncKey follows account health and the minute, not progress values.
+func (a *App) syncKey() string {
+	a.syncTopic.Get()
+	if a.minute != nil {
+		a.minute.Get()
+	}
 	return fmt.Sprint(a.syncHealths(), a.syncBatch != nil, a.syncedAgo(), a.sidebarHidden, a.route.Page == PageSettings)
 }
 
+// syncChanged follows a sync starting, or ending as it was going: the
+// sync status shows it (syncTopic), and outside Settings, whose pages
+// show each account's sync, nothing else does, so no Page is made anew.
+// A failure, or the end of one, changes the accounts' badges: Bump.
+func (a *App) syncChanged() {
+	a.syncTopic.Bump()
+	if a.route.Page != PageSettings {
+		live.Unchanged()
+	}
+}
+
 // minuteTick is a signal that moves on every minute while the component
-// making it lasts, waking only what reads it.
+// making it lasts, waking only what reads it. While the window is hidden
+// it stops, and it moves on as the window shows again.
 func minuteTick() *ui.Signal[int] {
 	c := ui.Current()
 	n := ui.NewSignal(0)
+	hidden := c.WindowHidden()
 	var cancel func()
 	var tick func()
 	tick = func() {
+		cancel = nil
+		if hidden.Peek() {
+			return // shown again, it ticks (below)
+		}
 		n.Set(n.Peek() + 1)
 		cancel = c.After(time.Minute, tick)
 	}
 	cancel = c.After(time.Minute, tick)
-	ui.OnCleanup(func() { cancel() })
+	ui.Watch(hidden.Get, func(h, _ bool) {
+		if !h && cancel == nil {
+			n.Set(n.Peek() + 1)
+			cancel = c.After(time.Minute, tick)
+		}
+	})
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
 	return n
 }
 

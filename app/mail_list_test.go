@@ -128,6 +128,81 @@ func (h *harness) scrollLoad(n int) {
 	})
 }
 
+// A posted sync update can land between the two halves of one click.
+func TestMailClickAcrossRefresh(t *testing.T) {
+	for _, target := range []string{"sidebar", "list", "action"} {
+		t.Run(target, func(t *testing.T) {
+			h, accs := mailHarness(t, nil, "alice@example.com")
+			h.putMany(accs[0], 2)
+			h.waitMail("two messages", func() bool { return len(h.items()) == 2 })
+			first, second := h.items()[0], h.items()[1]
+			h.openThread(first.ID)
+			p := h.app.mail
+			h.until("reader ready", func() bool { return p.reader.loaded && !p.list.loading })
+			label := map[string]string{
+				"sidebar": i18n.T("mail.unified.starred"),
+				"list":    second.Subject,
+				"action":  i18n.T("mail.action.star"),
+			}[target]
+			r, ok := h.tt.Find(label)
+			if !ok {
+				t.Fatalf("no %q", label)
+			}
+			pt := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+			h.tt.MoveTo(pt)
+			h.tt.Press(pt, 0)
+			seq := p.reloadSeq
+			if target == "action" {
+				// A changed unread count also rebuilds the title next to the button.
+				// Two arrivals outnumber even a concurrent mark-read of the first thread.
+				for i, subject := range []string{"more", "another"} {
+					h.put(accs[0], "INBOX", coretest.Msg("bob@example.com", accs[0].Email, subject, "body", at(h.clock.Now(), 2+i)))
+				}
+				h.syncNow(accs[0])
+				h.post(p.reload)
+			} else {
+				h.post(p.refreshList)
+			}
+			h.until("refresh landed", func() bool { return p.reloadSeq > seq && !p.list.loading && !p.reader.read.loading })
+			h.tt.Release(pt)
+			switch target {
+			case "sidebar":
+				if h.app.route.View.Unified != "starred" {
+					t.Fatalf("sidebar click lost: %+v", h.app.route)
+				}
+			case "list":
+				if h.app.route.ThreadID != second.ID {
+					t.Fatalf("list click lost: %+v", h.app.route)
+				}
+			case "action":
+				h.waitMail("the open thread starred", p.reader.starred)
+				if h.app.route.ThreadID != first.ID {
+					t.Fatalf("star click lost: %+v", h.app.route)
+				}
+			}
+		})
+	}
+}
+
+func TestSidebarRefreshAfterCanceledClick(t *testing.T) {
+	h, _ := mailHarness(t, nil, "alice@example.com")
+	r := h.findSidebar(i18n.T("mail.unified.starred"))
+	pt := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	h.tt.MoveTo(pt)
+	h.tt.Press(pt, 0)
+	h.app.accounts[0].Alias = "Renamed"
+	live.Bump()
+	h.tt.Frame()
+	if h.tt.HasText("Renamed") {
+		t.Fatal("sidebar replaced while pressed")
+	}
+	h.tt.Release(ui.Point{})
+	h.tt.Frame()
+	if !h.tt.HasText("Renamed") || h.app.route.View.Unified != "inbox" {
+		t.Fatal("releasing outside should refresh the sidebar without navigating")
+	}
+}
+
 func TestSidebarAccountsAndViews(t *testing.T) {
 	h, accs := mailHarness(t, nil, "alice@example.com", "carol@example.com")
 	alias := "Work"
@@ -1071,6 +1146,56 @@ func TestBatchAcrossAccounts(t *testing.T) {
 	h.waitMail("dave's left", func() bool { return len(h.items()) == 1 })
 }
 
+func TestSidebarServerDrafts(t *testing.T) {
+	h, accs := mailHarness(t, nil, "alice@example.com")
+	acc := accs[0]
+	u := h.env.IMAP(acc.ID).User
+	if err := u.Create("Drafts", nil); err != nil {
+		t.Fatal(err)
+	}
+	raw := coretest.Msg(acc.Email, "bob@example.com", "Server plan", "first version", coretest.MessageID("a@x"))
+	if _, err := u.Append("Drafts", bytes.NewReader(raw), &imap.AppendOptions{Flags: []imap.Flag{imap.FlagDraft, imap.FlagSeen}}); err != nil {
+		t.Fatal(err)
+	}
+	h.put(acc, "Drafts", coretest.Msg(acc.Email, "bob@example.com", "Re: Server plan", "second version", coretest.MessageID("b@x"), coretest.InReplyTo("a@x")))
+	h.syncNow(acc)
+	h.waitMail("server drafts counted by total", func() bool {
+		ts := h.tt.Texts()
+		i := slices.Index(ts, "草稿 · 服务器")
+		return i >= 0 && i+1 < len(ts) && ts[i+1] == "2"
+	})
+	if h.draftsRow() != "" {
+		t.Fatal("server drafts counted as editable drafts")
+	}
+	h.click("草稿 · 服务器")
+	h.see("second version")
+	h.see("first version")
+	if len(h.items()) != 2 || len(h.app.mail.drafts) != 0 {
+		t.Fatalf("got %d messages and %d local drafts", len(h.items()), len(h.app.mail.drafts))
+	}
+	noDuplicates(t, h.items())
+	h.click("second version")
+	h.until("the server draft preview", func() bool { return h.app.mail.reader.loaded })
+	if msgs := h.app.mail.reader.msgs; len(msgs) != 1 || isSeen(msgs[0]) {
+		t.Fatalf("preview should show only the unread draft and preserve flags: %+v", msgs)
+	}
+	h.noCompose()
+	local := h.saveDraft(t.Context(), acc, "Local plan")
+	h.waitMail("local drafts counted separately", func() bool {
+		ts := h.tt.Texts()
+		i := slices.Index(ts, "草稿 · Godwit")
+		return i >= 0 && i+1 < len(ts) && ts[i+1] == "1" && h.draftsRow() == "1"
+	})
+	h.click("草稿 · Godwit")
+	h.see("Local plan")
+	if len(h.items()) != 0 || len(h.app.mail.drafts) != 1 || h.app.mail.drafts[0].ID != local.ID {
+		t.Fatal("expected only the local draft")
+	}
+	if f := h.folderOf(acc, "drafts"); f.Total != 2 || f.Unread != 1 {
+		t.Fatalf("server draft counts changed: %+v", f)
+	}
+}
+
 func TestDraftsListRoute(t *testing.T) {
 	h, accs := mailHarness(t, nil, "alice@example.com")
 	if err := h.env.IMAP(accs[0].ID).User.Create("Drafts", nil); err != nil {
@@ -1091,10 +1216,10 @@ func TestDraftsListRoute(t *testing.T) {
 	}
 	h.waitMail("the drafts counted", func() bool { return h.app.mail.draftCount == 2 })
 	h.tt.Frame()
-	if n := h.countTexts("草稿"); n != 2 {
-		t.Fatalf("%d 草稿 entries, want every account's and the account's one: %q", n, h.tt.Texts())
+	if h.countTexts("草稿") != 3 || h.countTexts("草稿 · Godwit") != 1 || h.countTexts("草稿 · 服务器") != 1 {
+		t.Fatalf("want unified, local and server draft rows: %q", h.tt.Texts())
 	}
-	h.navigate(Route{Page: PageMail, View: core.View{FolderID: h.folderOf(accs[0], "drafts").ID}})
+	h.click("草稿 · Godwit")
 	h.see("Draft hello")
 	h.see("bob@example.com")
 	if err := h.tt.RightClick("Draft bye"); err != nil {
@@ -1132,7 +1257,7 @@ func TestRowUnreadCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.waitMail("two unread of three", func() bool { return h.items()[0].Unread == 2 })
-	h.until("the dot labeled 2 unread", func() bool { _, ok := h.tt.Find("2 未读"); return ok })
+	h.until("the stripe labeled 2 unread", func() bool { _, ok := h.tt.Find("2 未读"); return ok })
 	if n := h.items()[0].Count; n != 3 {
 		t.Fatalf("the row holds %d messages, want 3", n)
 	}
@@ -1514,7 +1639,13 @@ func TestEmptyFolderLoadingOlder(t *testing.T) {
 		o := &h.app.mail.older
 		return !o.read.loading && (o.done[f.ID] || o.err != nil || o.notYet == f.ID)
 	})
-	h.post(func() { h.app.mail.older.read.loading = true })
+	h.post(func() { h.app.mail.list.loading = true })
+	h.advance(refreshEvery)
+	h.see(i18n.T("mail.empty")) // a background refresh keeps the settled empty state
+	h.post(func() {
+		h.app.mail.list.loading = false
+		h.app.mail.older.read.loading = true
+	})
 	h.advance(refreshEvery)
 	for _, s := range h.tt.Texts() {
 		if s == "没有邮件" || strings.HasPrefix(s, "正在加载更早") {
@@ -1523,8 +1654,7 @@ func TestEmptyFolderLoadingOlder(t *testing.T) {
 	}
 }
 
-// List row avatars align to the same 16 px left visual axis as the list header
-// ("今天"), with the unread dot pinned as a badge on the avatar's top-left corner.
+// The unread stripe belongs in the gutter, without shifting the avatar or text.
 func TestMailListAvatarAlignsWithHeader(t *testing.T) {
 	h, accs := mailHarness(t, []coretest.Option{coretest.WithoutAutoSync()}, "alice@example.com")
 	base := h.clock.Now()
@@ -1541,19 +1671,35 @@ func TestMailListAvatarAlignsWithHeader(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing sender row: %q", h.tt.Texts())
 	}
-	dot, ok := h.tt.Find(i18n.Tf("mail.row.unread", 1))
+	label := i18n.Tf("mail.row.unread", 1)
+	stripe, ok := h.tt.Find(label)
 	if !ok {
-		t.Fatalf("missing unread dot: %q", h.tt.Texts())
+		t.Fatalf("missing unread marker: %q", h.tt.Texts())
 	}
 	// Avatar (32 px) + gap (10 px) sits directly to the left of the sender column.
 	avatarX := who.X - 42
 	if math.Abs(float64(avatarX-today.X)) > 1 {
 		t.Fatalf("avatar left X = %.1f, group heading X = %.1f (who.X=%.1f): want aligned to 16 px axis", avatarX, today.X, who.X)
 	}
-	// Unread badge (12 px outer with 2 px ring) pins at (-5, -5) relative to avatar corner.
-	if math.Abs(float64(dot.X-(avatarX-5))) > 1 {
-		t.Fatalf("unread dot X = %.1f, want %.1f (corner badge on avatar at %.1f)", dot.X, avatarX-5, avatarX)
+	if stripe.W < 3 || stripe.H < 32 || stripe.X+stripe.W >= avatarX {
+		t.Fatalf("unread marker %+v should span the avatar height in the gutter left of %.1f", stripe, avatarX)
 	}
+	center := stripe.Center()
+	if px := h.tt.Image().RGBAAt(int(center.X), int(center.Y)); px.B <= px.R || px.B <= px.G {
+		t.Fatalf("unread stripe not visible: %v", px)
+	}
+	th, err := h.env.Svc.GetThread(t.Context(), h.items()[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.env.Svc.SetFlags(t.Context(), []int64{th.Messages[0].ID}, []string{`\Seen`}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.waitMail("read without shifting sender", func() bool {
+		_, marked := h.tt.Find(label)
+		read, found := h.tt.Find("Kraken")
+		return !marked && found && read.X == who.X && read.Y == who.Y
+	})
 }
 
 // rightClickBelow right-clicks the list's own space, a row's height under the

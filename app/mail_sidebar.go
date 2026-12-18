@@ -30,6 +30,9 @@ var folderIcons = map[string]string{"inbox": "inbox", "flagged": "star", "drafts
 
 // folderName is a role folder's name in the UI's language, else the server's name.
 func folderName(f core.Folder) string {
+	if f.Role == "drafts" && f.ID != 0 {
+		return i18n.T("mail.folder.drafts") + " · " + i18n.T("settings.account.server")
+	}
 	if f.Role == "flagged" {
 		return i18n.T("mail.unified.starred")
 	}
@@ -46,12 +49,13 @@ type sideFolder struct {
 	key         string // a user folder's path segments joined by "\x00"; "" for a role folder
 	depth       int    // 1 for role folders and top-level user folders
 	kids        bool
-	sum         int // unread in it and every folder under it
-	totalSum    int // total messages in it and every folder under it
+	sum         int   // unread in it and every folder under it
+	totalSum    int   // total messages in it and every folder under it
+	members     []int // indexes contributing to a folded row's live counters
 }
 
 // sidebarFolders are an account's folder rows: its role folders in roleOrder
-// (the local drafts for missing drafts), then its own folders as a tree split on the server's
+// (local drafts and any server drafts), then its own folders as a tree split on the server's
 // delimiter, each parent before its children and siblings by name, with a row
 // for a parent only named in paths. Folders under a role folder (Courier's
 // INBOX.Projects) show at the top, but keep the role folder in their key.
@@ -68,17 +72,21 @@ func sidebarFolders(acc int64, fs []core.Folder) []sideFolder {
 	if byRole["flagged"].Role == "" {
 		byRole["flagged"] = core.Folder{AccountID: acc, Role: "flagged"}
 	}
-	if byRole["drafts"].Role == "" {
-		byRole["drafts"] = core.Folder{AccountID: acc, Role: "drafts"}
-	}
 	var out []sideFolder
 	for _, r := range roleOrder {
+		if r == "drafts" {
+			name := i18n.T("mail.folder.drafts")
+			if byRole[r].ID != 0 {
+				name += " · Godwit"
+			}
+			out = append(out, sideFolder{Folder: core.Folder{AccountID: acc, Role: r}, name: name, depth: 1})
+		}
 		if f, ok := byRole[r]; ok {
 			out = append(out, sideFolder{Folder: f, name: folderName(f), depth: 1, sum: f.Unread, totalSum: f.Total})
 		}
 	}
 	nodes := map[string]*sideFolder{}
-	for _, f := range fs {
+	for index, f := range fs {
 		if f.Role != "" {
 			continue
 		}
@@ -99,6 +107,7 @@ func sidebarFolders(acc int64, fs []core.Folder) []sideFolder {
 				n = &sideFolder{Folder: core.Folder{AccountID: acc}, name: segs[k-1], key: key, depth: k - top}
 				nodes[key] = n
 			}
+			n.members = append(n.members, index)
 			n.sum += f.Unread
 			n.totalSum += f.Total
 			if k == len(segs) {
@@ -117,19 +126,49 @@ func sidebarFolders(acc int64, fs []core.Folder) []sideFolder {
 
 // Sidebar: the page switch; Compose; the unified views; the label and account
 // groups, each foldable; every account's drafts, the outbox and Scheduled
-// while they hold mail.
-func (p *mailPage) Sidebar() { live.Page(p.sidebar) }
+// while they hold mail. Rebuild only when the sidebar's own state changes.
+func (p *mailPage) Sidebar() {
+	p.a.sidebarHead()
+	sidebarRowsOn(p.sidebarKey, func(press func(bool)) {
+		p.sidePress = press
+		ui.OnCleanup(func() { p.sidePress = nil })
+		p.sidebar()
+	})
+}
+
+func sidebarRowsOn(key func() uint64, render func(func(bool))) {
+	// Rebuilding a pressed row discards the click. Keep this sidebar until
+	// release, including a release outside the row or a drag taking over.
+	// OnPress(false) precedes OnClick, so catch up after the event.
+	c := ui.Current()
+	var held bool
+	var generation uint64
+	released := ui.NewSignal(uint64(0))
+	press := func(down bool) {
+		held = down
+		if !held {
+			c.Post(func() { released.Set(released.Peek() + 1) })
+		}
+	}
+	live.PageOn(func() uint64 {
+		if held {
+			released.Get() // only a deferred rebuild needs to observe the release
+		} else {
+			generation = key()
+		}
+		return generation
+	}, func(uint64) { render(press) })
+}
 
 func (p *mailPage) sidebar() {
 	c := ui.Current()
 	a := p.a
 	th := ui.Untrack(c.Theme)
-	a.sidebarHead()
 	p.sideBegin()
 	defer p.sideEnd()
 	a.sidebarScroll(func() {
 		compose := kit.SidebarItem(kit.SidebarItemOpts{OnClick: live.H(p.compose)}).Style(style.Gap(th.Space(2.5)))
-		compose.Children(func() {
+		compose.OnPress(p.sidePress).Children(func() {
 			kit.SidebarIcon(compose, "square-pen", false)
 			ui.Text(i18n.T("mail.compose"))
 		})
@@ -191,7 +230,7 @@ type sidebarSection string
 // saves Settings.SidebarOrder. The menu starts with the section's own items, if any.
 func (p *mailPage) sectionHead(head ui.Element, order []string, section string, items func(*ui.Menu)) {
 	i := slices.Index(order, section)
-	head.Drag(sidebarSection(section))
+	head.OnPress(p.sidePress).Drag(sidebarSection(section))
 	dragging := ui.NewSignal(false)
 	head.OnDragging(dragging.Set).Style(s.When(dragging, s.Opacity(0.4)))
 	// where a header dragged over this one would go: under it from above, else over it
@@ -433,12 +472,15 @@ func (p *mailPage) inboxAccountRow(acc core.Account, f core.Folder) {
 	item.Children(func() {
 		p.a.accountMark(acc)
 		ui.Text(name).Style(style.SingleLine(true), style.Grow(1), style.Shrink(1)).Role(ui.RoleNone)
-		if f.Unread > 0 {
-			kit.Text(strconv.Itoa(f.Unread), t.Text.Xs).Style(style.TextColor(t.Muted))
-		}
+		live.On(func() int { current, _ := p.inboxFolder(acc.ID); return current.Unread }, func(n int) {
+			if n > 0 {
+				kit.Text(strconv.Itoa(n), t.Text.Xs).Style(style.TextColor(t.Muted))
+			}
+		})
 	})
 	item.ContextMenu(func(m *ui.Menu) {
-		m.Item(i18n.T("mail.mark_all_read")).Disabled(f.Unread == 0).OnClick(func() {
+		current, _ := p.inboxFolder(acc.ID)
+		m.Item(i18n.T("mail.mark_all_read")).Disabled(current.Unread == 0).OnClick(func() {
 			defer live.Bump()
 			p.markViewAsRead(v)
 		})
@@ -472,15 +514,22 @@ func (p *mailPage) navItem(icon, label string, v core.View, count int) {
 	item.Children(func() {
 		kit.SidebarIcon(item, icon, on)
 		ui.Text(label).Style(style.SingleLine(true), style.Grow(1), style.Shrink(1))
-		if count > 0 {
-			kit.Text(strconv.Itoa(count), t.Text.Xs).Style(style.TextColor(t.Muted))
+		badge := func(n int) {
+			if n > 0 {
+				kit.Text(strconv.Itoa(n), t.Text.Xs).Style(style.TextColor(t.Muted))
+			}
+		}
+		if v.Unified == "inbox" {
+			live.On(p.inboxUnread, badge)
+		} else {
+			badge(count)
 		}
 	})
 	if v.Unified == "inbox" || v.Unified == "starred" {
 		item.ContextMenu(func(m *ui.Menu) {
 			switch v.Unified {
 			case "inbox":
-				m.Item(i18n.T("mail.mark_all_read")).Disabled(count == 0).OnClick(func() {
+				m.Item(i18n.T("mail.mark_all_read")).Disabled(p.inboxUnread() == 0).OnClick(func() {
 					defer live.Bump()
 					p.markViewAsRead(v)
 				})
@@ -523,7 +572,7 @@ func (p *mailPage) account(acc core.Account) {
 					if hideInbox && f.Role == "inbox" {
 						continue
 					}
-					if f.Role == "drafts" {
+					if f.Role == "drafts" && f.ID == 0 {
 						p.accountLabelsNav(acc.ID)
 					}
 					if hide != "" && strings.HasPrefix(f.key, hide) {
@@ -537,6 +586,7 @@ func (p *mailPage) account(acc core.Account) {
 					p.folderRow(f, fOpen)
 				}
 			}}).Label(name + " · " + i18n.T("mail.other_folders"))
+		row.OnPress(p.sidePress)
 		p.dragTarget(row, mailTarget{
 			keys: func(d mailDrag) []string {
 				var keys []string
@@ -607,16 +657,50 @@ func (p *mailPage) folderRow(f sideFolder, open *bool) {
 	p.folderDrop(item, f, open)
 	if real {
 		p.sideStop(item, v)
+	} else {
+		item.OnPress(p.sidePress)
+	}
+	// Keep rows mounted while the sync changes their badges. The structural
+	// key covers folder order, so the common case is a single indexed read.
+	idx := slices.IndexFunc(p.folders[f.AccountID], func(row core.Folder) bool { return row.ID == f.ID })
+	current := func() sideFolder {
+		fs := p.folders[f.AccountID]
+		row := f
+		if f.kids && !*open {
+			row.sum, row.totalSum = 0, 0
+			for _, i := range f.members {
+				if i < len(fs) {
+					row.sum += fs[i].Unread
+					row.totalSum += fs[i].Total
+				}
+			}
+		}
+		if idx >= 0 && idx < len(fs) && fs[idx].ID == f.ID {
+			row.Folder = fs[idx]
+		}
+		return row
 	}
 	item.Children(func() {
 		kit.SidebarIcon(item, cmp.Or(folderIcons[f.Role], "folder"), on)
 		ui.Text(f.name).Style(style.SingleLine(true), style.Grow(1), style.Shrink(1))
-		n := f.Unread
-		if f.kids && !*open {
-			n = f.sum
-		}
-		if n > 0 && f.Role != "junk" && f.Role != "trash" {
-			kit.Text(strconv.Itoa(n), t.Text.Xs).Style(style.TextColor(t.Muted))
+		if f.Role != "junk" && f.Role != "trash" {
+			live.On(func() int {
+				row := current()
+				switch {
+				case f.Role == "drafts" && f.ID == 0:
+					return p.draftCounts[f.AccountID]
+				case f.Role == "drafts":
+					return row.Total
+				case f.kids && !*open:
+					return row.sum
+				default:
+					return row.Unread
+				}
+			}, func(n int) {
+				if n > 0 {
+					kit.Text(strconv.Itoa(n), t.Text.Xs).Style(style.TextColor(t.Muted))
+				}
+			})
 		}
 		if f.kids {
 			ch, label := kit.Chevron(live.F(func() bool { return *open }), theme.IconXs), "mail.folder.expand"
@@ -624,11 +708,12 @@ func (p *mailPage) folderRow(f sideFolder, open *bool) {
 				label = "mail.folder.collapse"
 			}
 			if real { // the row opens the folder; the chevron folds it
-				ch.OnClick(live.H(toggle)).Label(i18n.Tf(label, f.name))
+				ch.OnPress(p.sidePress).OnClick(live.H(toggle)).Label(i18n.Tf(label, f.name))
 			}
 		}
 	})
 	item.ContextMenu(func(m *ui.Menu) {
+		f := current()
 		if real && f.Role != "drafts" && f.Role != "sent" { // a path-only parent is no folder to act on
 			switch f.Role {
 			case "trash":
@@ -797,7 +882,7 @@ func (p *mailPage) accountLabelsNav(accID int64) {
 					}
 				})
 			}
-		}})
+		}}).OnPress(p.sidePress)
 }
 
 // mailDrag is one or more mail list rows being dragged onto a sidebar folder.
@@ -1269,9 +1354,9 @@ func (p *mailPage) newDraft(then func(core.Draft)) {
 	})
 }
 
-// sidebarHead is the top of either page's sidebar: the page switch. Search is
-// the title bar's field. On splitChrome platforms (Windows/Linux), the page
-// switch lives in the aligned Mica context bar above the sidebar.
+// Keep sidebarHead outside the list's live rebuild so a refresh between press
+// and release preserves the page switch click. On splitChrome platforms
+// (Windows/Linux), the switch lives in the context bar above the sidebar.
 func (a *App) sidebarHead() {
 	c := ui.Current()
 	if splitChrome() {

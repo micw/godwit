@@ -160,6 +160,7 @@ type Service struct {
 	editMu     sync.Mutex                  // local changes (SetFlags, Move, Delete, drafts, Send) read then write
 	ruleRunMu  sync.Mutex                  // one rule run at a time (runRule): the consumer, a retry, a run over existing mail
 
+	outboxLocks sync.Map // account ID → 1-slot semaphore, independent of the receive lock
 	workersMu   sync.Mutex
 	workers     map[int64]*worker
 	closed      bool
@@ -1034,6 +1035,13 @@ func (s *Service) syncAccount(ctx context.Context, accountID int64, explicit boo
 		}
 	}
 	more, err := mailsync.Fetch(ctx, s.db, recv, accountID, s.bus, only, originals{s, accountID})
+	// A refused folder must not strand previews from every other folder.
+	var refused *backend.FolderError
+	if reader, ok := recv.(graphBodyReader); ok && only == nil && (err == nil || errors.As(err, &refused)) {
+		pending, bodyErr := s.fillGraphBodies(ctx, accountID, reader)
+		err = errors.Join(err, bodyErr)
+		more = more || pending
+	}
 	if err == nil {
 		err = s.logDaily(ctx) // daily rules run after the day's first complete sync
 	}

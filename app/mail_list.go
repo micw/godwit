@@ -132,6 +132,7 @@ type mailPage struct {
 	outbox                   []outboxEntry           // every account's
 	scheduled                []outboxEntry           // every account's, sent later (isScheduled); not in outbox
 	drafts                   []core.Draft            // the drafts folder's account's (every account's in allDrafts), when it shows
+	draftCounts              map[int64]int           // local drafts by account, excluding the outbox
 	draftCount               int                     // every account's but archives', for the sidebar
 	draftSel                 int64                   // the draft the pane shows; 0 for none
 	draftView                map[int64]draftInfo     // by draft, made when the drafts load
@@ -140,11 +141,13 @@ type mailPage struct {
 	accOpenSeen              map[int64]bool          // what accOpen last was when it was saved, by account
 	accLabelsOpen            map[int64]*bool         // account labels unfolded in the sidebar, by account
 	folderOpen               map[folderKey]*bool     // user folders unfolded in the sidebar
+	sidePress                func(bool)              // keep a pressed sidebar row until release
 	side                     sideKeys                // the sidebar arrow keys (sidebar_keys.go)
 	draftScroll              kit.ScrollKeeper        // the draft pane's scrolling, as the pane is made anew (by draft)
 	outboxScroll             kit.ScrollKeeper        // the outbox's and Scheduled's, as theirs is (by which)
 	labelsOpen, accountsOpen bool                    // the sidebar's groups unfolded
 	spring                   sidebarSpring           // sidebar groups and folders spring-opened during a mail drag
+	sideSum                  sideSum                 // sidebarKey's hash, kept for its buffer
 
 	searchOpen, searched bool
 	query                string
@@ -494,6 +497,7 @@ func (p *mailPage) reloadList(cached bool) {
 		scheduled    []outboxEntry
 		drafts       []core.Draft
 		draftCount   int
+		draftCounts  map[int64]int
 		items        []mailItem
 		cursor       string
 		threads      bool
@@ -535,7 +539,7 @@ func (p *mailPage) reloadList(cached bool) {
 			if starredByAcc, starredTotal, err = a.svc.StarredCounts(ctx); err != nil {
 				return err
 			}
-			byAcc, err := a.svc.DraftCounts(ctx)
+			draftCounts, err = a.svc.DraftCounts(ctx)
 			if err != nil {
 				return err
 			}
@@ -543,7 +547,7 @@ func (p *mailPage) reloadList(cached bool) {
 			for _, acc := range accs {
 				if !isArchive(acc) {
 					sendable = append(sendable, acc.ID)
-					draftCount += byAcc[acc.ID]
+					draftCount += draftCounts[acc.ID]
 				}
 			}
 			if snap != nil {
@@ -562,12 +566,16 @@ func (p *mailPage) reloadList(cached bool) {
 			}
 		}
 		threads = st.ThreadView
+		if f, ok := findFolder(folders, v.FolderID); ok && f.Role == "drafts" {
+			// Each synced draft gets its own row, even replies in one thread.
+			threads = false
+		}
 		if readViews {
 			if saved, err = a.svc.SavedViews(ctx); err != nil {
 				return err
 			}
 		}
-		draftsAcc, isDrafts := draftsOf(folders, v)
+		draftsAcc, isDrafts := draftsOf(v)
 		switch {
 		case v.Unified == "outbox" || v.Unified == "scheduled" || v == (core.View{}):
 		case viewList && readViews && !slices.ContainsFunc(saved, func(b core.SavedView) bool { return b.ID == savedViewID }): // deleted: viewsLoaded leaves it
@@ -618,7 +626,7 @@ func (p *mailPage) reloadList(cached bool) {
 		p.folders, p.drafts, p.threads = folders, drafts, threads
 		if counts {
 			p.outbox, p.scheduled = outbox, scheduled
-			p.draftCount = draftCount
+			p.draftCount, p.draftCounts = draftCount, draftCounts
 			p.starredUnread, p.starredUnreadTotal = starredByAcc, starredTotal
 			p.mailboxUnread = mailboxes
 			p.simpleLogin = slBoxes
@@ -1206,8 +1214,7 @@ func (p *mailPage) sendUnsubscribe(id int64, u core.Unsubscribe) {
 	})
 }
 
-// localDrafts is the drafts entry of an account whose server has no drafts
-// folder: drafts are local, so every account has one.
+// localDrafts lists editable drafts independently of the server folder.
 func localDrafts(acc int64) core.View {
 	return core.View{Unified: "drafts:" + strconv.FormatInt(acc, 10)}
 }
@@ -1268,9 +1275,8 @@ func starredOf(v core.View) (int64, bool) {
 	return 0, false
 }
 
-// draftsOf returns the account whose drafts v lists: a drafts-role folder's,
-// or a localDrafts entry's; 0 for allDrafts.
-func draftsOf(folders map[int64][]core.Folder, v core.View) (int64, bool) {
+// draftsOf recognizes only local draft views; 0 for allDrafts.
+func draftsOf(v core.View) (int64, bool) {
 	if v == allDrafts {
 		return 0, true
 	}
@@ -1278,13 +1284,12 @@ func draftsOf(folders map[int64][]core.Folder, v core.View) (int64, bool) {
 		n, err := strconv.ParseInt(id, 10, 64)
 		return n, err == nil
 	}
-	f, ok := findFolder(folders, v.FolderID)
-	return f.AccountID, ok && f.Role == "drafts"
+	return 0, false
 }
 
 // viewAccount is the account a view belongs to; 0 for a unified view.
 func (p *mailPage) viewAccount(v core.View) int64 {
-	if acc, ok := draftsOf(p.folders, v); ok {
+	if acc, ok := draftsOf(v); ok {
 		return acc
 	}
 	if acc, ok := starredOf(v); ok {
@@ -1441,7 +1446,7 @@ func (p *mailPage) Title() (string, string) {
 	case v.Unified == "scheduled":
 		return i18n.T("mail.scheduled"), ""
 	default:
-		if _, ok := draftsOf(p.folders, v); ok && v.FolderID == 0 {
+		if _, ok := draftsOf(v); ok {
 			return i18n.T("mail.folder.drafts"), ""
 		}
 		if f, ok := p.folder(v.FolderID); ok {
@@ -1598,7 +1603,7 @@ func (p *mailPage) searchHeader() {
 			defer live.Bump()
 			p.runSearch()
 		})
-		live.Page(p.filterChips)
+		live.PageOn(p.filterChipsKey, func(uint64) { p.filterChips() })
 		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(th.Space(2))).Children(func() {
 			kit.Text(live.F(p.searchHint), t.Text.Xs).Style(style.TextColor(t.Muted), style.Grow(1), style.Shrink(1))
 			live.Show(p.savableSearch, func() {
@@ -1628,7 +1633,7 @@ func (p *mailPage) searchHeader() {
 }
 
 func (p *mailPage) isDraftsView() bool {
-	_, ok := draftsOf(p.folders, p.view)
+	_, ok := draftsOf(p.view)
 	return ok
 }
 
@@ -1959,9 +1964,14 @@ func (p *mailPage) mailList(ls *listSel) {
 			d := data.Get()
 			// An empty folder still fetching older mail is loading, not empty: its placeholders, not 没有邮件 above a spinner.
 			// The unread filter is not: its list is short or empty because the read mail is hidden, so its empty state stays put while the list reads.
-			loading := p.list.loading || p.older.read.loading
+			loading := (p.list.loading && !p.listLanded) || p.older.read.loading
 			if len(d.rows) > 0 {
 				return ""
+			}
+			if !p.searched && p.filter == 0 && len(p.leaving) == 0 {
+				if f, ok := p.folder(p.view.FolderID); ok && p.a.syncBusy(f.AccountID) {
+					return "syncing"
+				}
 			}
 			switch {
 			case len(p.leaving) == 0 && (loading && p.filter == 0 || p.pagingUnread()):
@@ -1976,10 +1986,14 @@ func (p *mailPage) mailList(ls *listSel) {
 			return "empty"
 		}, func(state string) {
 			switch state {
+			case "syncing":
+				listEmpty(kit.EmptyOpts{Icon: "refresh-cw", Title: i18n.T("shell.sync.syncing")})
 			case "placeholder":
-				for range 6 {
-					p.skeletonRow()
-				}
+				ui.Column().Style(style.Position(style.Absolute), style.Left(0), style.Top(0), style.Right(0), style.Bottom(0)).Children(func() {
+					for range 6 {
+						p.skeletonRow()
+					}
+				})
 			case "results":
 				p.noResults()
 			case "view":
@@ -2182,9 +2196,6 @@ type olderLoad struct {
 
 // olderFolder is the folder whose older mail the list may fetch, or 0.
 func (p *mailPage) olderFolder() int64 {
-	if _, drafts := draftsOf(p.folders, p.view); drafts || p.view.FolderID == 0 {
-		return 0
-	}
 	return p.view.FolderID
 }
 
@@ -2327,7 +2338,7 @@ func (p *mailPage) resultWho(it mailItem) string {
 	return it.Who
 }
 
-// resultRow is a search result: no unread gutter, the subject and the start
+// resultRow is a search result: the subject and the start
 // of the text with the matches marked, and the folder it is in.
 func (p *mailPage) resultRow(it mailItem) ui.Element {
 	c := ui.Current()
@@ -2336,9 +2347,9 @@ func (p *mailPage) resultRow(it mailItem) ui.Element {
 	col := ui.Column().Group().Style(style.Padding(th.Space(2.5), th.Space(2)))
 	return col.Children(func() {
 		who := p.resultWho(it)
-		withAvatar(who, p.itemAvatar(it), func() {
+		withAvatarUnread(who, p.itemAvatar(it), it.Unread, func() {
 			ui.Row().Style(style.Gap(th.Space(1.5)), style.Align(style.Center)).Children(func() {
-				ui.Text(who).Style(style.FontWeight(500), style.SingleLine(true), style.Shrink(1)) // the lead line, as a list row's
+				ui.Text(who).Style(style.FontWeight(it.rowWeight(500)), style.SingleLine(true), style.Shrink(1))
 				securityIcon(p.a.settings, it.Security)
 				ui.Spacer()
 				p.star(it, func() { p.batch("toggle_star", []mailItem{it}) })
@@ -2351,7 +2362,7 @@ func (p *mailPage) resultRow(it mailItem) ui.Element {
 			if subject == "" {
 				subject = i18n.T("mail.no_subject")
 			}
-			marked(subject, q).Style(style.SingleLine(true))
+			marked(subject, q).Style(style.FontWeight(it.rowWeight(400)), style.SingleLine(true))
 			if it.Snippet != "" {
 				marked(it.Snippet, q).Style(style.FontSize(t.Text.Xs), style.TextColor(t.Muted), style.SingleLine(true))
 			}
@@ -2597,33 +2608,39 @@ func withAvatar(who string, img ui.ImageSource, lines func()) {
 	withAvatarUnread(who, img, 0, lines)
 }
 
-// withAvatarUnread is withAvatar with an unread badge pinned to the avatar's
-// top-left corner when unread > 0, keeping avatars aligned to the list's 16 px axis.
+// Distinguish unread mail by weight as well as color, in either row order.
+func (it mailItem) rowWeight(read style.Weight) style.Weight {
+	if it.Unread > 0 {
+		return 700
+	}
+	return read
+}
+
+// Draw the unread stripe in the existing gutter so marking mail read never
+// moves its avatar or text. Keep the unread count available to screen readers.
 func withAvatarUnread(who string, img ui.ImageSource, unread int, lines func()) {
 	c := ui.Current()
 	t, th := theme.Of(), ui.Untrack(c.Theme)
 	ui.Row().Style(style.Gap(th.Space(2.5))).Children(func() {
+		if unread > 0 {
+			ui.Box().Style(style.Position(style.Absolute), style.Left(-th.Space(2)), style.Top(0), style.Bottom(0),
+				style.Width(th.Space(1)), style.Radius(th.Space(0.5)), style.Background(t.Unread)).
+				PassThrough(true).Label(i18n.Tf("mail.row.unread", unread))
+		}
 		ui.Box().Style(style.AlignSelf(style.Start), style.NoShrink(true)).Children(func() {
 			kit.AvatarImage(who, img).Label("").Role(ui.RoleNone)
-			if unread > 0 {
-				ui.Box().Style(style.Position(style.Absolute), style.Left(-th.Space(1.25)), style.Top(-th.Space(1.25)), style.Radius(th.Space(1.5)), style.Background(t.Unread), style.BorderWidth(th.Space(0.5)), style.BorderColor(t.Background)).Style(style.Width(th.Space(3)), style.Height(th.Space(3))).
-					Label(i18n.Tf("mail.row.unread", unread))
-			}
 		})
 		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(th.Space(0.5))).Children(lines)
 	})
 }
 
 // row is one thread or message: who, when, the subject and the start of the
-// text beside the sender's avatar; unread ones in the foreground, with a corner
-// dot on the avatar that says how many are unread to assistive technology.
+// text beside the sender's avatar.
 // toggleStar is its star's action, nil for a row that only shows (star).
 func (p *mailPage) row(it mailItem, toggleStar func()) ui.Element {
 	c := ui.Current()
 	t := theme.Of()
 	th, small := ui.Untrack(c.Theme), t.Text.Xs
-	// The lead line is medium and the line under it regular, read or not:
-	// read mail steps both a shade down, as the design's rows.
 	ink := t.Subdued
 	if it.Unread > 0 {
 		ink = t.Foreground
@@ -2637,8 +2654,8 @@ func (p *mailPage) row(it mailItem, toggleStar func()) ui.Element {
 			}
 			subjectFirst := p.a.settings.ListRowOrder == core.ListRowSubject
 			// who is who the mail is with, its count and security mark: the line's lead, or its second line.
-			who := func(weight int) {
-				ui.Text(it.Who).Style(style.FontWeight(style.Weight(weight)), style.TextColor(ink), style.SingleLine(true), style.Shrink(1))
+			who := func(weight style.Weight) {
+				ui.Text(it.Who).Style(style.FontWeight(it.rowWeight(weight)), style.TextColor(ink), style.SingleLine(true), style.Shrink(1))
 				if it.Thread && it.Count > 1 { // how many messages the conversation holds, a plain count as the sidebar's
 					kit.Text(strconv.Itoa(it.Count), small).Style(style.TextColor(t.Muted)).Style(style.NoShrink(true)).Label(i18n.Tf("reader.thread_count", it.Count))
 				}
@@ -2646,7 +2663,7 @@ func (p *mailPage) row(it mailItem, toggleStar func()) ui.Element {
 			}
 			ui.Row().Style(style.Gap(th.Space(1.5)), style.Align(style.Center)).Children(func() {
 				if subjectFirst {
-					ui.Text(subject).Style(style.FontWeight(500), style.TextColor(ink), style.SingleLine(true), style.Shrink(1))
+					ui.Text(subject).Style(style.FontWeight(it.rowWeight(500)), style.TextColor(ink), style.SingleLine(true), style.Shrink(1))
 				} else {
 					who(500)
 				}
@@ -2660,7 +2677,7 @@ func (p *mailPage) row(it mailItem, toggleStar func()) ui.Element {
 			if subjectFirst {
 				ui.Row().Style(style.Gap(th.Space(1.5)), style.Align(style.Center)).Children(func() { who(400) })
 			} else {
-				ui.Text(subject).Style(style.TextColor(ink), style.SingleLine(true))
+				ui.Text(subject).Style(style.FontWeight(it.rowWeight(400)), style.TextColor(ink), style.SingleLine(true))
 			}
 			icon, line, due, overdue := rowStatus(p.a.clock.Now(), it)
 			if line != "" || due != "" {

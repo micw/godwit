@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/godwit-email/godwit/core"
 	"github.com/godwit-email/godwit/core/auth"
+	"github.com/godwit-email/godwit/core/events"
 	"github.com/godwit-email/godwit/internal/i18n"
 	"github.com/godwit-email/godwit/internal/icons"
 	"github.com/godwit-email/godwit/internal/kit"
@@ -230,15 +232,42 @@ func (a *App) syncStatus(hs []syncHealth, hasAlert bool) (ui.Element, bool) {
 	default:
 		text = a.syncedAgo()
 	}
+	// Keep the chip and its popover mounted as snapshots arrive. Only the
+	// message count needs to fit beside Settings; folder details live in the menu.
+	caption := func(accessible bool) string {
+		a.syncTopic.Get()
+		if dotLevel != syncBusy && !hasAlert {
+			return text
+		}
+		messages, previews, reporting := 0, 0, false
+		for _, h := range hs {
+			if p, ok := a.syncProgress[h.acc.ID]; ok {
+				messages += p.Messages
+				previews += p.Previews
+				reporting = true
+			}
+		}
+		if !reporting || messages+previews == 0 {
+			return text
+		}
+		if accessible {
+			label := i18n.Tf("shell.sync.downloaded", messages)
+			if previews > 0 {
+				label += fmt.Sprintf(" · %s: %d", i18n.T("palette.act.preview"), previews)
+			}
+			return label
+		}
+		return fmt.Sprintf("↓ %d", messages+previews)
+	}
 	chip := kit.SidebarItem(kit.SidebarItemOpts{Small: true, OnClick: func() { defer live.Bump(); a.syncOpen = !a.syncOpen }}).
-		Style(style.Padding(0, th.Space(1.5))).Style(style.Gap(th.Space(1.5))).Style(style.TextColor(t.Muted)).Expanded(live.F(func() bool { return a.syncOpen })).Label(text).Style(style.Shrink(1)).Style(style.MinWidth(0))
+		Style(style.Padding(0, th.Space(1.5))).Style(style.Gap(th.Space(1.5))).Style(style.TextColor(t.Muted)).Expanded(live.F(func() bool { return a.syncOpen })).Label(live.F(func() string { return caption(true) })).Style(style.Shrink(1)).Style(style.MinWidth(0))
 	chip.Children(func() {
 		if showDot {
 			if s, ok := syncDot(dotLevel); ok {
 				kit.StatusDot(s)
 			}
 		}
-		kit.Text(text, t.Text.Xs).Style(style.SingleLine(true)).Style(style.Shrink(1))
+		kit.Text(live.F(func() string { return caption(false) }), t.Text.Xs).Style(style.SingleLine(true)).Style(style.Shrink(1))
 		ui.Icon(icons.Get("chevron-down")).Style(style.Width(theme.IconXs), style.Height(theme.IconXs)).Style(style.NoShrink(true))
 	})
 	return chip, true
@@ -247,12 +276,11 @@ func (a *App) syncStatus(hs []syncHealth, hasAlert bool) (ui.Element, bool) {
 // titleSync is the sync chip at the title bar's end while the sidebar, whose
 // foot holds it, is folded: a failing account stays in sight, its menu below.
 func (a *App) titleSync() {
-	tick := minuteTick()
 	live.On(func() string {
 		if !a.sidebarHidden || a.route.Page == PageSettings {
 			return "" // the sidebar's foot shows it
 		}
-		return a.syncKey(tick)
+		return a.syncKey()
 	}, func(key string) {
 		if key == "" {
 			return
@@ -319,6 +347,19 @@ func (a *App) syncAccounts(hs []syncHealth, indent float32, act func(func()) fun
 					kit.Text(h.status, xs).Style(style.TextColor(color)).Style(style.SingleLine(true))
 				})
 			})
+			type snapshot struct {
+				progress events.Progress
+				present  bool
+			}
+			live.On(func() snapshot {
+				a.syncTopic.Get()
+				p, ok := a.syncProgress[h.acc.ID]
+				return snapshot{p, ok}
+			}, func(s snapshot) {
+				if s.present {
+					syncProgressDetails(s.progress, indent)
+				}
+			})
 			if h.reason != "" {
 				r := kit.Text(h.reason, xs).Style(style.TextColor(t.Muted)).Style(style.Padding(0, 0, 0, indent))
 				if h.err != "" {
@@ -338,6 +379,42 @@ func (a *App) syncAccounts(hs []syncHealth, indent float32, act func(func()) fun
 			}
 		})
 	}
+}
+
+func syncProgressDetails(p events.Progress, indent float32) {
+	t, th := theme.Of(), ui.Untrack(ui.Current().Theme)
+	ui.Column().Style(style.Padding(0, 0, 0, indent), style.Gap(th.Space(1))).Children(func() {
+		if p.Folder != "" {
+			folder := kit.Text(p.Folder, t.Text.Xs).Style(style.SingleLine(true))
+			kit.Tooltip(folder, p.Folder)
+		}
+		count := i18n.Tf("shell.sync.downloaded", p.Messages)
+		if p.Previews > 0 {
+			kit.Text(fmt.Sprintf("%s: %d", i18n.T("palette.act.preview"), p.Previews), t.Text.Xs)
+		}
+		if p.BodiesTotal > 0 {
+			count = fmt.Sprintf("%s: %d / %d", i18n.T("settings.signature.content"), p.Messages, p.BodiesTotal)
+			kit.Progress(float32(p.Messages), float32(p.BodiesTotal), count)
+		}
+		if p.Bytes > 0 {
+			count += " · " + formatBytes(p.Bytes)
+		}
+		if p.Messages > 0 || p.BodiesTotal > 0 {
+			kit.Text(count, t.Text.Xs).Style(style.TextColor(t.Muted))
+		}
+		elapsed := p.Elapsed.Truncate(time.Second).String()
+		if p.Elapsed > 0 && p.Messages+p.Previews > 0 {
+			rate := fmt.Sprintf("%.1f", float64(p.Messages+p.Previews)/p.Elapsed.Seconds())
+			elapsed += " · " + i18n.Tf("shell.sync.rate", rate)
+		}
+		kit.Text(elapsed, t.Text.Xs).Style(style.TextColor(t.Muted))
+		if p.FoldersTotal > 0 {
+			current := min(p.FoldersDone+1, p.FoldersTotal)
+			folders := i18n.Tf("shell.sync.folders", current, p.FoldersTotal)
+			kit.Text(folders, t.Text.Xs).Style(style.TextColor(t.Muted))
+			kit.Progress(float32(p.FoldersDone), float32(p.FoldersTotal), folders)
+		}
+	})
 }
 
 // accountMark is the account's provider mark or custom icon, with a badge on its corner

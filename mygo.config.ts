@@ -10,8 +10,8 @@ if (Boolean(provisioningProfile) !== Boolean(entitlements)) {
 
 export default {
   name: "Godwit",
-  identifier: "email.godwit.app",
-  version: "1.47.0", // x-release-please-version
+  identifier: "io.github.micw.godwit",
+  version: "2026.12.1",
   copyright: "© 2026 The Godwit Authors",
   icon: "assets/icon.png",
   // Godwit as the mail app: macOS's Info.plist and Linux's desktop entry offer it
@@ -38,17 +38,13 @@ export default {
     entitlements: entitlements || "assets/entitlements.plist",
     notarize: env.NOTARY_KEYCHAIN ? { keychainProfile: "notary", keychain: env.NOTARY_KEYCHAIN } : undefined,
   },
-  windows: { signCommand: env.WINDOWS_SIGN_COMMAND },
-  // Installers and updates live in the R2 bucket that dl.godwit.email serves;
-  // installed apps check update-<platform>.json there. `mygo build -upload`
-  // puts them in with the R2 token in AWS_ACCESS_KEY_ID and
-  // AWS_SECRET_ACCESS_KEY, the manifests last.
-  updates: {
-    publicKey: "CxE4iKi5zjKGP5eXJEzffin11gMKBzHmLVr5RhAyGqk=",
-    url: "https://dl.godwit.email",
-    s3: {
-      bucket: "godwit-downloads", // Godwit's alone: its files sit at the root, as dl.godwit.email/install.sh
-      endpoint: "https://9c578ed9cad837fb4a2564db7b36b483.r2.cloudflarestorage.com",
-    },
+  // Keep the program name, but don't replace the upstream shortcuts or installation.
+  windows: { installDirName: "Godwit-micw", displayName: "Godwit (micw)", signCommand: env.WINDOWS_SIGN_COMMAND },
+  // The Arch package updates through pacman, not the Windows release feed.
+  updates: env.MICW_ARCH_PACKAGE === "1" ? undefined : {
+    publicKey: "O9tAPj4hb3H2hkNlQVbv9Um/eQsMAVdPQH2nG1mTVUo=",
+    github: "micw/godwit",
+    tagPrefix: "micw-v",
+    deltas: 0,
   },
 };

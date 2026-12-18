@@ -83,6 +83,35 @@ func (f searchFilters) query(now time.Time, acc int64, text string) core.SearchQ
 	return q
 }
 
+// filterChipsKey follows the chips and menu options, not sync progress or
+// label counts: rebuilding an open popover mid-press loses the click.
+// Expanded and the sender draft have their own bindings.
+func (p *mailPage) filterChipsKey() uint64 {
+	var h sideSum
+	h.reset()
+	h.str(i18n.Language())
+	h.int(p.searchAccount())
+	h.str(p.sf.from)
+	h.int(int64(p.sf.span))
+	h.bool(p.sf.attach)
+	h.bool(p.sf.unread)
+	h.bool(p.sf.starred)
+	h.int(p.sf.labelID)
+	h.int(int64(len(p.a.accounts)))
+	for _, a := range p.a.accounts {
+		h.int(a.ID)
+		h.str(a.Email)
+	}
+	h.int(int64(len(p.a.labels)))
+	for _, l := range p.a.labels {
+		h.int(l.ID)
+		h.str(l.Name)
+		h.str(l.Icon)
+		h.str(l.Color)
+	}
+	return h.sum()
+}
+
 // filterChips is the row of filters under the search box; a change searches
 // again.
 func (p *mailPage) filterChips() {
@@ -157,7 +186,7 @@ func (p *mailPage) labelFilter() {
 	cur, set := p.a.label(p.sf.labelID)
 	set = set && p.sf.labelID != 0
 	b := kit.Pressable(kit.PressableOpts{Glass: true, OnClick: func() { defer live.Bump(); p.sf.labelOpen = !p.sf.labelOpen }}).
-		Label(i18n.T("mail.filter.label.name")).Expanded(p.sf.labelOpen).Style(s.Height(th.Space(6))).Style(s.PaddingX(th.Space(2))).Style(s.Gap(th.Space(1))).Style(s.Radius(t.Radius.Md))
+		Label(i18n.T("mail.filter.label.name")).Expanded(live.F(func() bool { return p.sf.labelOpen })).Style(s.Height(th.Space(6))).Style(s.PaddingX(th.Space(2))).Style(s.Gap(th.Space(1))).Style(s.Radius(t.Radius.Md))
 	if set {
 		b.Style(s.Background(t.Hover))
 	}
@@ -227,7 +256,7 @@ func filterChip(label string, on bool, open *bool, click func()) ui.Element {
 		b.Style(s.Background(t.Hover))
 	}
 	if open != nil {
-		b.Expanded(*open)
+		b.Expanded(live.F(func() bool { return *open }))
 	}
 	b.Children(func() {
 		kit.Text(label, t.Text.Xs).Style(s.SingleLine(true))

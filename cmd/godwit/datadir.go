@@ -9,7 +9,7 @@ import (
 )
 
 // productionDataDir is Godwit's data directory: the system's per-user config
-// directory joined with "Godwit", except on Windows, where it is .godwit in the
+// directory joined with "Godwit", except on Windows, where it is .godwit-micw in the
 // home directory: an MSIX redirects what it creates under %APPDATA% into its
 // private store, where the CLI and the Local API socket cannot reach it.
 // It needs neither a running App nor a display.
@@ -17,7 +17,7 @@ func productionDataDir() (string, error) {
 	mygo.App.SetName("Godwit")
 	if runtime.GOOS == "windows" {
 		home, err := os.UserHomeDir()
-		return filepath.Join(home, ".godwit"), err
+		return filepath.Join(home, ".godwit-micw"), err
 	}
 	return mygo.App.Path(mygo.PathUserData)
 }
